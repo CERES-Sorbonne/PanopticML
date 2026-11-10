@@ -33,7 +33,7 @@ dependencies = [
     "torchvision",
     "transformers>=5.19",
     "accelerate",  # needed by transformers for device_map
-    "faiss-cpu",
+    "faiss-cpu>=1.12",  # older Windows wheels bundle libomp140, which aborts next to torch's libiomp5md (OMP Error #15)
     "scikit-learn",
     "scipy",
     "numpy",

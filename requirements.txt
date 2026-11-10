@@ -2,7 +2,7 @@ torch>=2.6.0
 torchvision
 transformers>=5.19
 accelerate
-faiss-cpu
+faiss-cpu>=1.12
 scikit-learn
 scipy
 numpy
