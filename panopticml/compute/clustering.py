@@ -7,6 +7,7 @@ import torch
 from panoptic.core.databases.media.models import Vector
 from panoptic.models.action_models import ScoreList, Score, Group
 from ..utils import similarity_matrix
+from .kmeans_torch import kmeans_torch
 
 
 def make_clusters(vectors: list[Vector], **kwargs) -> (list[list[str]], list[int]):
@@ -52,6 +53,14 @@ def _reduce_for_density(vectors, n_components=8, n_neighbors=15) -> np.ndarray:
 
 def _make_clusters_faiss(vectors, nb_clusters=6, **kwargs) -> (np.ndarray, np.ndarray):
     def _make_single_kmean(vectors, nb_clusters):
+        if torch.cuda.is_available():
+            try:
+                return kmeans_torch(vectors, nb_clusters, "cuda")
+            except Exception as e:
+                logging.getLogger(__name__).warning(
+                    "torch GPU k-means failed (%s: %s), falling back", type(e).__name__, e)
+            finally:
+                torch.cuda.empty_cache()
         # Try the GPU when faiss reports one (CUDA/ROCm, or Metal since faiss 1.15),
         # and fall back to CPU if it fails. On faiss <= 1.15.1 the Metal build reports
         # a GPU but Kmeans(gpu=True) raises NameError on the CUDA-only

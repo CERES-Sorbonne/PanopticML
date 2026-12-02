@@ -485,20 +485,15 @@ class PanopticML(APlugin):
                 message=f"Model {transformer.name} does not support text similarity",
             )])
 
-        texts_to_transform = []
-        text_vectors = []
         self._load_text_vectors(vec_type)
-
-        for text in tags_text:
-            if text in self.text_vectors[vec_type]:
-                text_vectors.append(self.text_vectors[vec_type][text])
-            else:
-                texts_to_transform.append(text)
+        cache = self.text_vectors[vec_type]
+        texts_to_transform = list(dict.fromkeys(t for t in tags_text if t not in cache))
 
         if texts_to_transform:
             transformed = transformer.get_text_vectors(texts_to_transform)
-            text_vectors = [*transformed, *text_vectors]
             self._save_text_vectors(texts_to_transform, transformed, vec_type)
+
+        text_vectors = [cache[text] for text in tags_text]
 
         pano_vectors = self.project.get_vectors(type_id=vec_type.id, sha1s=sha1s)
         if not pano_vectors:
