@@ -37,6 +37,7 @@ dependencies = [
     "scikit-learn",
     "scipy",
     "numpy",
+    "requests",
     "fast_hdbscan",
     "umap-learn",
     "pacmap",

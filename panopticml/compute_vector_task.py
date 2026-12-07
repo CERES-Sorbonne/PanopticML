@@ -251,7 +251,7 @@ class ComputeVectorsTask(Task):
             size, patch_size = high_res, self.transformer.patch_size
         elif keep_ratio:
             # the processor fits the patch budget itself: an elongated image can need twice the side
-            size, patch_size = 2 * size, 1
+            size, patch_size = getattr(self.transformer, 'keep_ratio_side', None) or 2 * size, 1
         greyscale = self.vec_type.params.get('greyscale', False)
 
         try:

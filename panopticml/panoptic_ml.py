@@ -20,6 +20,7 @@ from panoptic.core.databases.data.models import Instance
 from panoptic.core.databases.media.models import Map, Vector, VectorType
 
 from .compute import make_clusters
+from .compute.api_embedder import DEFAULT_IMAGE_SIZE, ApiConfig, ApiError, ApiFormat, EmbeddingApi, check_api
 from .compute.clustering import cluster_by_text
 from .compute.faiss_tree import FaissTreeManager
 from .compute.transformer import TransformerManager, supports_high_resolution
@@ -41,11 +42,26 @@ MIN_MAP_POINTS = 4
 
 
 class PluginParams(BaseModel):
+    """
+    @compute_on_import: compute the vectors of new images on import
+    @save_text_searches: cache the vectors of text searches
+    @neural_engine: Apple Silicon: also compute CLIP / SigLIP / EmbeddingGemma vectors on the Neural Engine, next to the GPU (~2-3x faster, slightly less precise)
+    @api_enabled: compute the vectors of API vector types with the embedding API below
+    @api_url: embedding server URL, e.g. http://127.0.0.1:8080 (llama.cpp, Unsloth Studio, vLLM)
+    @api_key: API key, sent as a Bearer token (empty: none)
+    @api_format: request format; auto detects llama.cpp, otherwise uses vLLM
+    @api_batch_size: images per request (llama.cpp only, vLLM takes one)
+    @api_parallel_requests: requests sent at the same time
+    """
     compute_on_import: bool = True
     save_text_searches: bool = False
-    # Apple Silicon: also compute CLIP / SigLIP / EmbeddingGemma vectors on the Neural Engine, next
-    # to the GPU (~2-3x faster; its fp16 vectors are slightly less precise)
     neural_engine: bool = True
+    api_enabled: bool = False
+    api_url: str = ''
+    api_key: str = ''
+    api_format: ApiFormat = ApiFormat.auto
+    api_batch_size: int = 16
+    api_parallel_requests: int = 2
 
 
 class ModelEnum(Enum):
@@ -58,6 +74,13 @@ class ModelEnum(Enum):
     mobileclip_s2 = "apple/MobileCLIP2-S2"
     mobileclip_l14 = "apple/MobileCLIP2-L-14"
     embeddinggemma2 = "google/embeddinggemma-2"
+
+
+def _api_disabled_result() -> ActionResult:
+    return ActionResult(notifs=[Notif(
+        NotifType.ERROR, name="EmbeddingApiDisabled",
+        message="Enable the embedding API in the PanopticML settings first",
+    )])
 
 
 def vector_name(vec_type: VectorType) -> str:
@@ -86,6 +109,8 @@ class PanopticML(APlugin):
         except TypeError:   # Panoptic without conditional params: every option is shown
             self.add_action_easy(self.create_default_vector_type, ['vector_type'])
         self.add_action_easy(self.create_custom_vector_type, ['vector_type'])
+        self.add_action_easy(self.create_api_vector_type, ['vector_type'])
+        self.add_action_easy(self.test_api, ['settings'])
         self.add_action_easy(self.compute_vectors, ['vector'])
         self.add_action_easy(self.find_images, ['similar'])
         self.add_action_easy(self.find_images_from_file, ['execute'])
@@ -98,7 +123,7 @@ class PanopticML(APlugin):
         self.add_action_easy(self.tsne, ['map', 'execute'])
 
         self.trees = FaissTreeManager(self)
-        self.transformers = TransformerManager()
+        self.transformers = TransformerManager(api_config=self._enabled_api_config)
         self.text_vectors: defaultdict = defaultdict(dict)
         self._stopped = threading.Event()
 
@@ -163,6 +188,54 @@ class PanopticML(APlugin):
             )])
         return self._create_vector_type(model, greyscale, high_resolution, keep_ratio)
 
+    def create_api_vector_type(self, ctx: ActionContext, model: str = '', image_size: int = DEFAULT_IMAGE_SIZE,
+                               greyscale: bool = False) -> ActionResult:
+        """Create a vector type computed by the embedding API of the plugin settings.
+        @model: model name sent to the API (empty: the first model the server lists)
+        @image_size: long side of the images sent, in pixels (aspect ratio kept)
+        @greyscale: convert images to greyscale before embedding
+        """
+        if not self.params.api_enabled:
+            return _api_disabled_result()
+        model = model.strip()
+        if not model:
+            try:
+                models = EmbeddingApi(self._api_config()).models()
+            except ApiError as e:
+                return ActionResult(notifs=[Notif(NotifType.ERROR, name="EmbeddingApiError", message=str(e))])
+            if not models:
+                return ActionResult(notifs=[Notif(
+                    NotifType.ERROR, name="EmbeddingApiError",
+                    message="The API lists no model: give the model name",
+                )])
+            model = models[0]
+        vt = VectorType(id=-1, source=self.name,
+                        params={"model": model, "api": True, "image_size": max(32, image_size),
+                                "greyscale": greyscale, "keep_ratio": True})
+        res = self.project.upsert_vector_type(vt)
+        return ActionResult(value=msgspec.structs.asdict(res))
+
+    def test_api(self, ctx: ActionContext) -> ActionResult:
+        """Test the embedding API"""
+        try:
+            message = check_api(self._api_config())
+        except Exception as e:
+            return ActionResult(notifs=[Notif(NotifType.ERROR, name="EmbeddingApiError", message=str(e))])
+        return ActionResult(notifs=[Notif(NotifType.INFO, name="EmbeddingApiOk", message=message)])
+
+    def _api_config(self) -> ApiConfig:
+        p = self.params
+        return ApiConfig(url=p.api_url, key=p.api_key, format=p.api_format,
+                         batch_size=p.api_batch_size, parallel_requests=p.api_parallel_requests)
+
+    def _enabled_api_config(self) -> ApiConfig:
+        if not self.params.api_enabled:
+            raise ApiError("Enable the embedding API in the PanopticML settings first")
+        return self._api_config()
+
+    def _api_unavailable(self, vec_type: VectorType) -> bool:
+        return bool(vec_type.params.get('api')) and not self.params.api_enabled
+
     def _create_vector_type(self, model: str, greyscale: bool, high_resolution: bool,
                             keep_ratio: bool) -> ActionResult:
         if high_resolution and not supports_high_resolution(model):
@@ -185,6 +258,8 @@ class PanopticML(APlugin):
         """Compute image embedding vectors for selected images.
         @vec_type: the vector space to compute into
         """
+        if self._api_unavailable(vec_type):
+            return _api_disabled_result()
         instances = self._get_instances(context)
         task = self._enqueue_vectors_task(instances, vec_type)
         return ActionResult(task_id=task.id if task else None)
@@ -207,7 +282,8 @@ class PanopticML(APlugin):
             return
         instances = self._instances_under_folder(root_folder_id)
         for vt in self._refresh_vector_types():
-            self._enqueue_vectors_task(instances, vt)
+            if not self._api_unavailable(vt):
+                self._enqueue_vectors_task(instances, vt)
 
     def _refresh_vector_types(self) -> list[VectorType]:
         """Re-read this plugin's vector types. They can be created or deleted from the UI

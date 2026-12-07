@@ -717,9 +717,11 @@ type_to_class_mapping = {
 
 
 class TransformerManager:
-    def __init__(self):
+    def __init__(self, api_config=None):
         self.transformers: dict[int, Transformer] = {}
         self._lock = threading.Lock()
+        # () -> ApiConfig, for the vector types computed by an embedding API
+        self.api_config = api_config
 
     def get(self, vec_type: VectorType) -> Transformer:
         type_id = vec_type.id
@@ -728,8 +730,16 @@ class TransformerManager:
         with self._lock:
             if self.transformers.get(type_id):
                 return self.transformers[type_id]
-            self.transformers[type_id] = get_transformer(vec_type.params["model"])
+            self.transformers[type_id] = self._load(vec_type)
             return self.transformers[type_id]
+
+    def _load(self, vec_type: VectorType):
+        params = vec_type.params
+        if params.get('api'):
+            from .api_embedder import DEFAULT_IMAGE_SIZE, ApiTransformer
+            return ApiTransformer(params['model'], self.api_config,
+                                  int(params.get('image_size') or DEFAULT_IMAGE_SIZE))
+        return get_transformer(params["model"])
 
     def clear(self) -> None:
         """Drop every loaded model and hand the freed memory back to the GPU."""
