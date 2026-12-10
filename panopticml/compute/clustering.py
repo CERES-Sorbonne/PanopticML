@@ -11,13 +11,15 @@ from ..utils import similarity_matrix
 from .kmeans_torch import kmeans_torch
 
 
-def make_clusters(vectors: list[Vector], **kwargs) -> (list[list[str]], list[int]):
+def make_clusters(vectors: list[Vector], method="kmeans", **kwargs) -> (list[list[str]], list[int]):
+    """method: "kmeans" (kwargs of _make_clusters_faiss) or "density" (kwargs of _make_density_clusters)."""
     data, sha1 = zip(*[(i.data, i.sha1) for i in vectors])
     sha1 = np.asarray(sha1)
     # single contiguous float32 copy (faiss-ready) instead of tuple -> asarray later
     vecs = np.ascontiguousarray(data, dtype=np.float32)
 
-    clusters, distances = _make_clusters_faiss(vecs, **kwargs)
+    make = _make_density_clusters if method == "density" else _make_clusters_faiss
+    clusters, distances = make(vecs, **kwargs)
     clusters = clusters.astype(np.int64, copy=False)
 
     # Bucket points by cluster label in a single O(N log N) pass instead of one
@@ -83,10 +85,65 @@ def warmup_density() -> None:
     # from 4096 points UMAP's own kNN goes through pynndescent, which has its own JIT
     n = 500 if torch.cuda.is_available() else 4200
     vectors = np.random.default_rng(0).standard_normal((n, 32)).astype(np.float32)
-    _make_clusters_faiss(vectors, nb_clusters=-1)
+    _make_density_clusters(vectors)
 
 
-def _make_clusters_faiss(vectors, nb_clusters=6, density_coords=None, **kwargs) -> (np.ndarray, np.ndarray):
+def _make_density_clusters(vectors, min_cluster_size=0, max_cluster_percent=50.0,
+                           min_samples=10, assign_noise=True, reduced=None, on_reduced=None) -> (np.ndarray, np.ndarray):
+    """HDBSCAN on a UMAP reduction of the vectors: reduced (a cached _reduce_for_density result),
+    or a new one, handed to on_reduced so it can be cached.
+
+    max_cluster_percent caps cluster sizes: without it the excess-of-mass selection often keeps
+    one cluster holding most images (94% on a 100k paintings corpus, 86% on a 1.2k one).
+    Lower caps also split well-separated large groups, hence 50%.
+    """
+    # imported lazily: fast_hdbscan compiles its numba code on import (~13s, not cached on disk)
+    from fast_hdbscan import HDBSCAN
+    vectors = np.asarray(vectors)
+    n = len(vectors)
+    if min_cluster_size <= 0:
+        min_cluster_size = max(5, n // 1000)
+    if n <= min_cluster_size:
+        return np.zeros(n, dtype=np.int64), np.zeros(n, dtype=np.float32)
+    max_cluster_size = np.inf
+    if 0 < max_cluster_percent < 100:
+        max_cluster_size = max(int(n * max_cluster_percent / 100), min_cluster_size + 1)
+    if reduced is None:
+        reduced = _reduce_for_density(vectors)
+        if on_reduced is not None:
+            on_reduced(reduced)
+    clusterer = HDBSCAN(min_cluster_size=min_cluster_size, min_samples=max(1, min(min_samples, n - 1)),
+                        max_cluster_size=max_cluster_size)
+    indices = clusterer.fit_predict(reduced)
+    probabilities = clusterer.probabilities_
+    if assign_noise:
+        indices = _assign_noise(reduced, indices)
+    distances = np.zeros(n, dtype=np.float32)
+    # compute distances just like the one returned by kmeans to have consistent metrics
+    for cluster_id in np.unique(indices):
+        if cluster_id == -1:
+            distances[indices == -1] = 100.0
+            continue
+        cluster_mask = (indices == cluster_id)
+        cluster_vectors = vectors[cluster_mask]
+        center_vector = cluster_vectors[np.argmax(probabilities[cluster_mask])].reshape(1, -1)
+        distances[cluster_mask] = faiss.pairwise_distances(center_vector, cluster_vectors)[0]
+    return indices, distances
+
+
+def _assign_noise(points, labels) -> np.ndarray:
+    """Give each noise point (-1) the label of its nearest clustered point."""
+    clustered = labels >= 0
+    if clustered.all() or not clustered.any():
+        return labels
+    from scipy.spatial import cKDTree
+    _, nearest = cKDTree(points[clustered]).query(points[~clustered])
+    labels = labels.copy()
+    labels[~clustered] = labels[clustered][nearest]
+    return labels
+
+
+def _make_clusters_faiss(vectors, nb_clusters=6, **kwargs) -> (np.ndarray, np.ndarray):
     def _make_single_kmean(vectors, nb_clusters):
         if torch.cuda.is_available():
             try:
@@ -117,32 +174,8 @@ def _make_clusters_faiss(vectors, nb_clusters=6, density_coords=None, **kwargs) 
         return kmean.index.search(vectors, 1)
 
     vectors = np.asarray(vectors)
-    if nb_clusters == -1:
-        # imported lazily: numba JIT setup costs ~1s and only this branch needs it
-        from fast_hdbscan import HDBSCAN
-        clusterer = HDBSCAN(min_cluster_size=max(5, len(vectors) // 200), min_samples=3)
-        # density_coords: an existing 2D map of the same points, which spares the UMAP reduction
-        reduced = _reduce_for_density(vectors) if density_coords is None else density_coords
-        indices = clusterer.fit_predict(reduced)
-        # indices = clusterer.labels_
-        probabilities = clusterer.probabilities_
-        distances = np.zeros_like(probabilities, dtype=np.float32)
-        unique_clusters = np.unique(indices)
-        # compute distances just like the one returned by kmeans to have consistent metrics
-        for cluster_id in unique_clusters:
-            if cluster_id == -1:
-                distances[indices == -1] = 100.0
-                continue
-            cluster_mask = (indices == cluster_id)
-            cluster_vectors = vectors[cluster_mask]
-            cluster_probabilities = probabilities[cluster_mask]
-            center_local_index = np.argmax(cluster_probabilities)
-            center_vector = cluster_vectors[center_local_index].reshape(1, -1)
-            dists = faiss.pairwise_distances(center_vector, cluster_vectors)[0]
-            distances[cluster_mask] = dists
-    else:
-        # faiss refuses more centroids than points (e.g. clustering a small selection)
-        distances, indices = _make_single_kmean(vectors, min(nb_clusters, len(vectors)))
+    # faiss refuses more centroids than points (e.g. clustering a small selection)
+    distances, indices = _make_single_kmean(vectors, min(nb_clusters, len(vectors)))
     return indices.flatten(), distances.flatten()
 
 

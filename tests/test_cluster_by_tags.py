@@ -26,6 +26,7 @@ def _fake_plugin(cached: list[str]):
                              _get_instances=lambda ctx: [SimpleNamespace(sha1=v.sha1) for v in vectors])
     plugin.text_vectors[VT] = {t: AXIS[t] for t in cached}
     plugin._load_text_vectors = lambda vt: None
+    plugin._get_vectors = lambda ctx, type_id, sha1s: vectors
     plugin._save_text_vectors = lambda texts, vecs, vt: plugin.text_vectors[vt].update(zip(texts, vecs))
     return plugin
 

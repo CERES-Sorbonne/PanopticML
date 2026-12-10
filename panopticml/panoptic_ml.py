@@ -1,5 +1,4 @@
 import base64
-import json
 import pickle
 import threading
 from collections import defaultdict
@@ -40,9 +39,8 @@ def group_by_sha1(instances: list[Instance]) -> dict:
 
 # PaCMAP and UMAP fail below 4 points
 MIN_MAP_POINTS = 4
-# maps whose layout keeps cluster densities well enough to run HDBSCAN on them
-DENSITY_MAP_METHODS = ('pacmap', 'umap')
-MAP_INDEX_FILE = 'map_vector_types.json'
+# bump when _reduce_for_density changes, so older cached reductions are ignored
+DENSITY_CACHE_VERSION = 1
 
 
 class PluginParams(BaseModel):
@@ -119,6 +117,7 @@ class PanopticML(APlugin):
         self.add_action_easy(self.find_images, ['similar'])
         self.add_action_easy(self.find_images_from_file, ['execute'])
         self.add_action_easy(self.compute_clusters, ['group'])
+        self.add_action_easy(self.compute_density_clusters, ['group'])
         self.add_action_easy(self.cluster_by_tags, ['group'])
         self.add_action_easy(self.find_duplicates, ['group'])
         self.add_action_easy(self.search_by_text, ['execute', 'text_search'])
@@ -132,7 +131,7 @@ class PanopticML(APlugin):
         self._stopped = threading.Event()
         self._density_warmup_lock = threading.Lock()
         self._density_warmup_started = False
-        self._map_index_lock = threading.Lock()
+        self._density_cache_lock = threading.Lock()
 
     def _start(self) -> None:
         if len(self.vector_types) == 0:
@@ -356,43 +355,104 @@ class PanopticML(APlugin):
 
     def compute_clusters(self, context: ActionContext, vec_type: OwnVectorType,
                          nb_clusters: int = 10) -> ActionResult:
-        """Compute image clusters with Faiss K-means.
+        """Compute image clusters with K-means.
         @vec_type: vector space to cluster in
-        @nb_clusters: requested number of clusters, -1 to find them automatically (HDBSCAN, on an existing PaCMAP or UMAP map of these images when there is one)
+        @nb_clusters: requested number of clusters
         """
-        instances = self._get_instances(context)
-        sha1_to_instance = group_by_sha1(instances)
-        sha1s = list(sha1_to_instance.keys())
-        if not sha1s:
-            return ActionResult(notifs=[Notif(NotifType.ERROR, name="NoData", message="No instances found")])
+        if nb_clusters == -1:  # former way to ask for HDBSCAN
+            return self.compute_density_clusters(context, vec_type)
+        vectors, error = self._vectors_to_cluster(context, vec_type)
+        if error:
+            return error
+        self._start_density_warmup()
+        clusters, distances = make_clusters(vectors, method="kmeans", nb_clusters=nb_clusters)
+        return ActionResult(groups=self._cluster_groups(clusters, distances))
 
-        vectors = self.project.get_vectors(type_id=vec_type.id, sha1s=sha1s)
+    def compute_density_clusters(self, context: ActionContext, vec_type: OwnVectorType,
+                                 min_cluster_size: int = 0, max_cluster_percent: float = 50.0,
+                                 min_samples: int = 10, assign_noise: bool = True) -> ActionResult:
+        """Find clusters automatically (HDBSCAN): their number follows the density of the images.
+        @vec_type: vector space to cluster in
+        @min_cluster_size: smallest cluster, in images (0: automatic, 0.1% of the images and at least 5)
+        @max_cluster_percent: largest cluster, in % of the images (0: no limit). Lower it to split large clusters
+        @min_samples: higher values give fewer, denser clusters and more unclustered images
+        @assign_noise: put each unclustered image in the cluster of its nearest neighbour
+        """
+        vectors, error = self._vectors_to_cluster(context, vec_type)
+        if error:
+            return error
+        sha1s = [v.sha1 for v in vectors]
+        kwargs = dict(min_cluster_size=min_cluster_size, max_cluster_percent=max_cluster_percent,
+                      min_samples=min_samples, assign_noise=assign_noise)
+        # the UMAP reduction is the slow part (~25s for 100k images): computed once per
+        # vector type, then reused by every clustering of these images or a subset of them
+        cached = self._load_density_reduction(vec_type.id, sha1s)
+        if cached is not None:
+            kwargs['reduced'] = cached
+        else:
+            kwargs['on_reduced'] = lambda reduced: self._try_save_density_reduction(vec_type.id, sha1s, reduced)
+        clusters, distances = make_clusters(vectors, method="density", **kwargs)
+        return ActionResult(groups=self._cluster_groups(clusters, distances))
+
+    def _vectors_to_cluster(self, context: ActionContext, vec_type: VectorType):
+        sha1s = list(group_by_sha1(self._get_instances(context)).keys())
+        if not sha1s:
+            return None, ActionResult(notifs=[Notif(NotifType.ERROR, name="NoData", message="No instances found")])
+        vectors = self._get_vectors(context, vec_type.id, sha1s)
         if not vectors:
-            return ActionResult(notifs=[Notif(
+            return None, ActionResult(notifs=[Notif(
                 NotifType.ERROR,
                 name="NoData",
                 message=f"No vectors ({vector_name(vec_type)}) found. Compute vectors first.",
             )])
+        return vectors, None
 
-        notifs = None
-        kwargs = {}
-        if nb_clusters != -1:
-            self._start_density_warmup()
-        elif found := self._find_density_map(vec_type.id, [v.sha1 for v in vectors]):
-            point_map, coords = found
-            kwargs['density_coords'] = np.array([coords[v.sha1] for v in vectors], dtype=np.float32)
-            notifs = [Notif(NotifType.INFO, name="MapReused",
-                            message=f"Clusters computed on the existing map '{point_map.name}'.")]
-        clusters, distances = make_clusters(vectors, method="kmeans", nb_clusters=nb_clusters, **kwargs)
-
+    @staticmethod
+    def _cluster_groups(clusters, distances) -> list[Group]:
         groups = []
         for i, (cluster, distance) in enumerate(zip(clusters, distances)):
             group = Group(score=Score(value=float(distance), min=0, max=100, max_is_best=False))
             group.sha1s = sorted(cluster)
             group.name = f"Cluster {i}"
             groups.append(group)
+        return groups
 
-        return ActionResult(groups=groups, notifs=notifs)
+    def _density_reduction_path(self, vec_type_id: int):
+        return self.data_path / f'density_umap_{vec_type_id}_v{DENSITY_CACHE_VERSION}.npz'
+
+    def _load_density_reduction(self, vec_type_id: int, sha1s: list[str]) -> np.ndarray | None:
+        """Cached UMAP reduction rows of sha1s, or None when one of them is missing (e.g. a new import)."""
+        try:
+            with np.load(self._density_reduction_path(vec_type_id)) as cache:
+                cached_sha1s, coords = cache['sha1'], cache['coords']
+        except (FileNotFoundError, OSError, ValueError, KeyError):
+            return None
+        row = {s.decode(): i for i, s in enumerate(cached_sha1s.tolist())}
+        rows = [row.get(s) for s in sha1s]
+        if any(r is None for r in rows):
+            return None
+        return coords[rows]
+
+    def _try_save_density_reduction(self, vec_type_id: int, sha1s: list[str], reduced: np.ndarray) -> None:
+        try:
+            self._save_density_reduction(vec_type_id, sha1s, reduced)
+        except Exception as e:  # the clustering itself is fine, only the next one will be slower
+            print(f"PanopticML: could not cache the density reduction: {e}")
+
+    def _save_density_reduction(self, vec_type_id: int, sha1s: list[str], reduced: np.ndarray) -> None:
+        path = self._density_reduction_path(vec_type_id)
+        with self._density_cache_lock:
+            try:
+                with np.load(path) as cache:
+                    # a small selection must not replace the reduction of the whole project
+                    if len(cache['sha1']) > len(sha1s):
+                        return
+            except (FileNotFoundError, OSError, ValueError, KeyError):
+                pass
+            tmp = path.with_name(path.stem + '.tmp.npz')
+            # sha1s as bytes: numpy's unicode arrays take 4 bytes per character
+            np.savez(tmp, sha1=np.asarray(sha1s, dtype=np.bytes_), coords=np.asarray(reduced, dtype=np.float32))
+            tmp.replace(path)
 
     def find_duplicates(self, context: ActionContext, vec_type: OwnVectorType,
                         min_similarity: float = 0.95) -> ActionResult:
@@ -406,7 +466,7 @@ class PanopticML(APlugin):
         if not sha1s:
             return ActionResult()
 
-        pano_vectors = self.project.get_vectors(type_id=vec_type.id, sha1s=sha1s)
+        pano_vectors = self._get_vectors(context, vec_type.id, sha1s)
         tree = self.trees.get(vec_type)
         groups = self._compute_duplicate_groups(tree, pano_vectors, min_similarity)
         return ActionResult(groups=groups)
@@ -456,7 +516,7 @@ class PanopticML(APlugin):
             instances = self._get_instances(context)
             sha1s = [i.sha1 for i in instances]
             ignore_sha1s = set(sha1s)
-            raw_vectors = self.project.get_vectors(type_id=vec_type.id, sha1s=sha1s)
+            raw_vectors = self._get_vectors(context, vec_type.id, sha1s)
             vector_datas = [x.data for x in raw_vectors]
         else:
             im = Image.open(BytesIO(base64.b64decode(image_file)))
@@ -604,7 +664,7 @@ class PanopticML(APlugin):
 
         text_vectors = [cache[text] for text in tags_text]
 
-        pano_vectors = self.project.get_vectors(type_id=vec_type.id, sha1s=sha1s)
+        pano_vectors = self._get_vectors(context, vec_type.id, sha1s)
         if not pano_vectors:
             return ActionResult(notifs=[Notif(
                 NotifType.ERROR, name="NoData",
@@ -626,12 +686,12 @@ class PanopticML(APlugin):
         """
         instances = self._get_instances(ctx)
         sha1s = list({i.sha1 for i in instances})
-        vectors = self.project.get_vectors(vec_type.id, sha1s=sha1s)
+        vectors = self._get_vectors(ctx, vec_type.id, sha1s)
         if len(vectors) < MIN_MAP_POINTS:
             return ActionResult(notifs=[Notif(NotifType.ERROR, name="NoData",
                 message=f"Need at least {MIN_MAP_POINTS} vectors to compute a map (got {len(vectors)}).")])
         points = self.project.run_in_executor(self._get_pacmap_coordinates, vectors)
-        return self._save_map(points, vec_type, map_name or f"pacmap: {vec_type.params['model']}", 'pacmap')
+        return self._save_map(points, vec_type, map_name or f"pacmap: {vec_type.params['model']}")
 
     def tsne(self, ctx: ActionContext, vec_type: OwnVectorType, map_name: str = "") -> ActionResult:
         """Compute a t-SNE 2D map for the selected images.
@@ -640,12 +700,12 @@ class PanopticML(APlugin):
         """
         instances = self._get_instances(ctx)
         sha1s = list({i.sha1 for i in instances})
-        vectors = self.project.get_vectors(vec_type.id, sha1s=sha1s)
+        vectors = self._get_vectors(ctx, vec_type.id, sha1s)
         if len(vectors) < MIN_MAP_POINTS:
             return ActionResult(notifs=[Notif(NotifType.ERROR, name="NoData",
                 message=f"Need at least {MIN_MAP_POINTS} vectors to compute a map (got {len(vectors)}).")])
         points = self.project.run_in_executor(self._get_tsne_coordinates, vectors)
-        return self._save_map(points, vec_type, map_name or f"tsne: {vec_type.params['model']}", 'tsne')
+        return self._save_map(points, vec_type, map_name or f"tsne: {vec_type.params['model']}")
 
     def umap(self, ctx: ActionContext, vec_type: OwnVectorType, map_name: str = "") -> ActionResult:
         """Compute a UMAP 2D map for the selected images.
@@ -654,14 +714,14 @@ class PanopticML(APlugin):
         """
         instances = self._get_instances(ctx)
         sha1s = list({i.sha1 for i in instances})
-        vectors = self.project.get_vectors(vec_type.id, sha1s=sha1s)
+        vectors = self._get_vectors(ctx, vec_type.id, sha1s)
         if len(vectors) < MIN_MAP_POINTS:
             return ActionResult(notifs=[Notif(NotifType.ERROR, name="NoData",
                 message=f"Need at least {MIN_MAP_POINTS} vectors to compute a map (got {len(vectors)}).")])
         points = self.project.run_in_executor(self._get_umap_coordinates, vectors)
-        return self._save_map(points, vec_type, map_name or f"umap: {vec_type.params['model']}", 'umap')
+        return self._save_map(points, vec_type, map_name or f"umap: {vec_type.params['model']}")
 
-    def _save_map(self, points: dict, vec_type: VectorType, name: str, method: str) -> ActionResult:
+    def _save_map(self, points: dict, vec_type: VectorType, name: str) -> ActionResult:
         flat: list = []
         for sha1, (x, y) in points.items():
             flat += [sha1, x, y]
@@ -670,35 +730,7 @@ class PanopticML(APlugin):
             id=-1, source=self.name, name=name,
             key='sha1', count=len(points), data=flat,
         ))
-        self._remember_map(point_map.id, vec_type.id, method)
         return ActionResult(value=msgspec.structs.asdict(point_map))
-
-    # Maps carry no vector type in the database: this plugin keeps the link itself,
-    # so HDBSCAN can reuse a map of the same vectors instead of reducing them again.
-    def _load_map_index(self) -> dict[int, dict]:
-        try:
-            return {int(k): v for k, v in json.loads((self.data_path / MAP_INDEX_FILE).read_text()).items()}
-        except (FileNotFoundError, ValueError):
-            return {}
-
-    def _remember_map(self, map_id: int, vec_type_id: int, method: str) -> None:
-        with self._map_index_lock:
-            index = self._load_map_index()
-            index[map_id] = {'vec_type': vec_type_id, 'method': method}
-            (self.data_path / MAP_INDEX_FILE).write_text(json.dumps(index))
-
-    def _find_density_map(self, vec_type_id: int, sha1s: list[str]) -> tuple[Map, dict] | None:
-        """Most recent PaCMAP / UMAP map of this vector type that contains every sha1."""
-        ids = [i for i, m in self._load_map_index().items()
-               if m['vec_type'] == vec_type_id and m['method'] in DENSITY_MAP_METHODS]
-        if not ids:
-            return None
-        for point_map in sorted(self.project.get_maps(id=ids, source=self.name), key=lambda m: -m.id):
-            flat = point_map.data or []
-            coords = {flat[i]: (flat[i + 1], flat[i + 2]) for i in range(0, len(flat), 3)}
-            if all(s in coords for s in sha1s):
-                return point_map, coords
-        return None
 
     @staticmethod
     def _get_pacmap_coordinates(vectors: list[Vector]) -> dict:
@@ -751,6 +783,14 @@ class PanopticML(APlugin):
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    def _get_vectors(self, context: ActionContext, vec_type_id: int, sha1s: list[str]) -> list[Vector]:
+        if context.instance_ids:
+            return self.project.get_vectors(type_id=vec_type_id, sha1s=sha1s)
+        # whole project: reading every vector of the type is ~3x faster than
+        # filtering on 100k sha1s; keep only those of the project's instances
+        wanted = set(sha1s)
+        return [v for v in self.project.get_vectors(type_id=vec_type_id) if v.sha1 in wanted]
 
     def _get_instances(self, context: ActionContext) -> list:
         if context.instance_ids:
