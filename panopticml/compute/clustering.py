@@ -86,7 +86,7 @@ def warmup_density() -> None:
     _make_clusters_faiss(vectors, nb_clusters=-1)
 
 
-def _make_clusters_faiss(vectors, nb_clusters=6, **kwargs) -> (np.ndarray, np.ndarray):
+def _make_clusters_faiss(vectors, nb_clusters=6, density_coords=None, **kwargs) -> (np.ndarray, np.ndarray):
     def _make_single_kmean(vectors, nb_clusters):
         if torch.cuda.is_available():
             try:
@@ -121,7 +121,9 @@ def _make_clusters_faiss(vectors, nb_clusters=6, **kwargs) -> (np.ndarray, np.nd
         # imported lazily: numba JIT setup costs ~1s and only this branch needs it
         from fast_hdbscan import HDBSCAN
         clusterer = HDBSCAN(min_cluster_size=max(5, len(vectors) // 200), min_samples=3)
-        indices = clusterer.fit_predict(_reduce_for_density(vectors))
+        # density_coords: an existing 2D map of the same points, which spares the UMAP reduction
+        reduced = _reduce_for_density(vectors) if density_coords is None else density_coords
+        indices = clusterer.fit_predict(reduced)
         # indices = clusterer.labels_
         probabilities = clusterer.probabilities_
         distances = np.zeros_like(probabilities, dtype=np.float32)
