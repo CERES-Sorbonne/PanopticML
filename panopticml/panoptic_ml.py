@@ -21,7 +21,7 @@ from panoptic.core.databases.media.models import Map, Vector, VectorType
 
 from .compute import make_clusters
 from .compute.api_embedder import DEFAULT_IMAGE_SIZE, ApiConfig, ApiError, ApiFormat, EmbeddingApi, check_api
-from .compute.clustering import cluster_by_text
+from .compute.clustering import cluster_by_text, warmup_density
 from .compute.faiss_tree import FaissTreeManager
 from .compute.transformer import TransformerManager, supports_high_resolution
 from .compute_vector_task import ComputeVectorsTask
@@ -126,6 +126,8 @@ class PanopticML(APlugin):
         self.transformers = TransformerManager(api_config=self._enabled_api_config)
         self.text_vectors: defaultdict = defaultdict(dict)
         self._stopped = threading.Event()
+        self._density_warmup_lock = threading.Lock()
+        self._density_warmup_started = False
 
     def _start(self) -> None:
         if len(self.vector_types) == 0:
@@ -150,6 +152,23 @@ class PanopticML(APlugin):
                 self.transformers.get(t)
             except Exception as e:
                 print(f"PanopticML: pre-warm failed for vector type {t.id}: {e}")
+
+    def _start_density_warmup(self) -> None:
+        # the HDBSCAN path pays ~15s of numba JIT on first use: start it after a first
+        # k-means, in the background, rather than on every project open
+        with self._density_warmup_lock:
+            if self._density_warmup_started:
+                return
+            self._density_warmup_started = True
+        threading.Thread(target=self._warmup_density, name='panopticml-density-warmup', daemon=True).start()
+
+    def _warmup_density(self) -> None:
+        if self._stopped.is_set():
+            return
+        try:
+            warmup_density()
+        except Exception as e:
+            print(f"PanopticML: pre-warm of density clustering failed: {e}")
 
     def _stop(self) -> None:
         # Release model weights (GPU memory included) and faiss indexes with the plugin.
@@ -350,6 +369,8 @@ class PanopticML(APlugin):
                 message=f"No vectors ({vector_name(vec_type)}) found. Compute vectors first.",
             )])
 
+        if nb_clusters != -1:
+            self._start_density_warmup()
         clusters, distances = make_clusters(vectors, method="kmeans", nb_clusters=nb_clusters)
 
         groups = []

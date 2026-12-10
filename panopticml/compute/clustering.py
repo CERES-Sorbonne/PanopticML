@@ -1,4 +1,5 @@
 import logging
+import warnings
 
 import faiss
 import numpy as np
@@ -47,8 +48,42 @@ def _reduce_for_density(vectors, n_components=8, n_neighbors=15) -> np.ndarray:
     if len(reduced) <= 4 * n_neighbors or reduced.shape[1] <= n_components:
         return reduced
     import umap  # imported lazily: ~2.4s of pynndescent/numba JIT setup
-    return umap.UMAP(n_components=n_components, n_neighbors=n_neighbors, min_dist=0.0,
-                     metric="cosine").fit_transform(reduced)
+    knn = (None, None, None)
+    if torch.cuda.is_available():
+        # exact GPU kNN skips pynndescent (and its seconds of JIT on first use)
+        try:
+            knn = knn_cosine_torch(reduced, n_neighbors, "cuda")
+        except Exception as e:
+            logging.getLogger(__name__).warning(
+                "torch GPU kNN failed (%s: %s), falling back to pynndescent", type(e).__name__, e)
+        finally:
+            torch.cuda.empty_cache()
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r"precomputed_knn\[2\]")
+        return umap.UMAP(n_components=n_components, n_neighbors=n_neighbors, min_dist=0.0,
+                         metric="cosine", precomputed_knn=knn).fit_transform(reduced)
+
+
+def knn_cosine_torch(x: np.ndarray, k: int, device, max_chunk_bytes=1 << 29):
+    """Exact k nearest neighbours of unit vectors (self included), as cosine distances."""
+    t = torch.from_numpy(x).to(device)
+    # chunked so the (rows x n) similarity block stays bounded on large projects
+    chunk = max(1, max_chunk_bytes // (4 * len(t)))
+    indices = np.empty((len(t), k), dtype=np.int64)
+    distances = np.empty((len(t), k), dtype=np.float32)
+    for i in range(0, len(t), chunk):
+        sims, idx = (t[i:i + chunk] @ t.T).topk(k, dim=1)
+        indices[i:i + chunk] = idx.cpu().numpy()
+        distances[i:i + chunk] = (1 - sims).clamp_min_(0).cpu().numpy()
+    return indices, distances
+
+
+def warmup_density() -> None:
+    """Run the HDBSCAN path once on random data so its numba JIT is paid off the request path."""
+    # from 4096 points UMAP's own kNN goes through pynndescent, which has its own JIT
+    n = 500 if torch.cuda.is_available() else 4200
+    vectors = np.random.default_rng(0).standard_normal((n, 32)).astype(np.float32)
+    _make_clusters_faiss(vectors, nb_clusters=-1)
 
 
 def _make_clusters_faiss(vectors, nb_clusters=6, **kwargs) -> (np.ndarray, np.ndarray):
